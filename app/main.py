@@ -316,6 +316,8 @@ async def consultar_placas_stream(placas: str = Query(..., description="Placas s
             return
 
         async for evento in AcheCarService.consultar_em_massa_stream(placas_validas):
+            if evento.get("tipo") == "inicio":
+                evento["placas"] = placas_validas
             payload = json.dumps(evento, ensure_ascii=False)
             yield f"data: {payload}\n\n"
 

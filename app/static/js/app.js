@@ -256,6 +256,68 @@ async function consultarAcheCarStream() {
         resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }, 150);
 
+    let consultaConcluida = false;
+    let placasEsperadas = [];
+
+    const finalizarBotao = () => {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fa-solid fa-search"></i> Consultar Placas';
+    };
+
+    const continuarPlacasRestantes = async () => {
+        const jaProcessadas = new Set(acheCarResultados.map(r => r.placa));
+        const restantes = placasEsperadas.filter(p => !jaProcessadas.has(p));
+        if (restantes.length === 0) {
+            if (progressText) progressText.textContent = 'Conexão encerrada. Verifique os resultados acima.';
+            finalizarBotao();
+            return;
+        }
+
+        if (progressText) {
+            progressText.textContent = `Conexão SSE interrompida. Continuando ${restantes.length} placa(s) restante(s)...`;
+        }
+
+        for (let i = 0; i < restantes.length; i++) {
+            const placa = restantes[i];
+            const total = placasEsperadas.length || restantes.length;
+            const atual = jaProcessadas.size + i + 1;
+            const pct = Math.round((atual / total) * 1000) / 10;
+
+            if (progressText) progressText.textContent = `Consultando placa ${placa} (${atual} de ${total})...`;
+            if (progressPct) progressPct.textContent = `${pct}%`;
+            if (progressFill) progressFill.style.width = `${pct}%`;
+
+            try {
+                const resp = await fetch(`/api/consulta/placa/${encodeURIComponent(placa)}`);
+                const res = await resp.json();
+                acheCarResultados.push(res);
+                adicionarLinhaAcheCar(res);
+
+                if (res.status_code === 403 || res.status_code === 429) {
+                    showToast(res.erro || 'Acesso bloqueado pela API Pública.', 'warning');
+                    break;
+                }
+            } catch (e) {
+                acheCarResultados.push({
+                    placa,
+                    sucesso: false,
+                    status_code: 408,
+                    erro: 'Tempo de espera esgotado na consulta individual.'
+                });
+                adicionarLinhaAcheCar(acheCarResultados[acheCarResultados.length - 1]);
+            }
+
+            if (i < restantes.length - 1) {
+                await new Promise(r => setTimeout(r, 3200));
+            }
+        }
+
+        if (progressText) progressText.textContent = `Consulta concluída! ${acheCarResultados.length} placa(s) processadas.`;
+        if (progressPct) progressPct.textContent = '100%';
+        if (progressFill) progressFill.style.width = '100%';
+        finalizarBotao();
+    };
+
     try {
         const url = `/api/consulta/placa/stream?placas=${encodeURIComponent(texto)}`;
         acheCarEventSource = new EventSource(url);
@@ -266,6 +328,7 @@ async function consultarAcheCarStream() {
                 const data = JSON.parse(event.data);
 
                 if (data.tipo === 'inicio') {
+                    if (Array.isArray(data.placas)) placasEsperadas = data.placas;
                     if (progressText) progressText.textContent = data.mensagem;
                 } else if (data.tipo === 'consultando') {
                     if (progressText) progressText.textContent = data.mensagem;
@@ -288,14 +351,14 @@ async function consultarAcheCarStream() {
                 } else if (data.tipo === 'alerta') {
                     showToast(data.mensagem, 'warning');
                 } else if (data.tipo === 'concluido' || data.tipo === 'erro') {
+                    consultaConcluida = true;
                     if (progressText) progressText.textContent = data.mensagem;
                     if (progressPct) progressPct.textContent = '100%';
                     if (progressFill) progressFill.style.width = '100%';
 
                     acheCarEventSource.close();
                     acheCarEventSource = null;
-                    btn.disabled = false;
-                    btn.innerHTML = '<i class="fa-solid fa-search"></i> Consultar Placas';
+                    finalizarBotao();
 
                     showToast(data.mensagem, data.tipo === 'erro' ? 'error' : 'success');
                 }
@@ -310,13 +373,14 @@ async function consultarAcheCarStream() {
                 acheCarEventSource.close();
                 acheCarEventSource = null;
             }
-            btn.disabled = false;
-            btn.innerHTML = '<i class="fa-solid fa-search"></i> Consultar Placas';
-            if (progressText) progressText.textContent = 'Consulta finalizada.';
+            if (!consultaConcluida) {
+                continuarPlacasRestantes();
+            } else {
+                finalizarBotao();
+            }
         };
     } catch (err) {
-        btn.disabled = false;
-        btn.innerHTML = '<i class="fa-solid fa-search"></i> Consultar Placas';
+        finalizarBotao();
         showToast(`Erro ao iniciar consulta: ${err.message}`, 'error');
     }
 }

@@ -1,6 +1,7 @@
 import re
 import asyncio
 import random
+import socket
 import aiohttp
 from typing import List, Dict, Any, Optional, AsyncGenerator
 
@@ -56,11 +57,21 @@ class AcheCarService:
     ]
 
     @classmethod
+    def _criar_sessao(cls) -> aiohttp.ClientSession:
+        """Cria ClientSession IPv4 sem keep-alive persistente para evitar travamentos de socket/DNS."""
+        connector = aiohttp.TCPConnector(
+            family=socket.AF_INET,
+            force_close=True,
+            enable_cleanup_closed=True
+        )
+        return aiohttp.ClientSession(connector=connector)
+
+    @classmethod
     async def consultar_placa_stream(
         cls,
         placa: str,
         session: aiohttp.ClientSession,
-        max_tentativas: int = 3
+        max_tentativas: int = 2
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Consulta os dados do veículo na base pública AcheCar para uma placa.
@@ -88,24 +99,23 @@ class AcheCarService:
             tentativa += 1
             ua = random.choice(cls.USER_AGENTS)
             headers = {
-                "Content-Type": "application/json",
                 "User-Agent": ua,
                 "Accept": "application/json, text/plain, */*",
                 "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
                 "Referer": f"https://www.achecar.com.br/consulta-gratuita?plate={placa_limpa}"
             }
-            params = {"plate": placa_limpa, "ck": "true"}
+            params = {"plate": placa_limpa}
 
             precisa_retentar = False
             motivo_retentativa = ""
 
             try:
-                # Timeout de 14s por tentativa (tempo suficiente para responder sem travar a fila)
+                # Timeout enxuto (8s total, 4s conexão, 6s leitura) para falhar rápido e não estourar limite serverless
                 async with session.get(
                     cls.BASE_URL,
                     params=params,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=14, connect=5)
+                    timeout=aiohttp.ClientTimeout(total=8, connect=4, sock_read=6)
                 ) as response:
                     status = response.status
                     if status == 200:
@@ -129,13 +139,21 @@ class AcheCarService:
                         yield {"tipo": "resultado", "resultado": ultimo_resultado}
                         return
                     elif status in (403, 429):
-                        # Rate limit: parar para proteção
+                        # Rate limit ou verificação anti-bot: parar para proteção e exibir motivo real
+                        msg_bloqueio = "Acesso temporariamente bloqueado pela API Pública (Rate Limit). O sistema pausará para proteção."
+                        try:
+                            err_json = await response.json(content_type=None)
+                            detalhe = err_json.get("message") or err_json.get("error")
+                            if detalhe:
+                                msg_bloqueio = f"API Pública retornou HTTP {status}: {detalhe}"
+                        except Exception:
+                            pass
                         ultimo_resultado = {
                             "placa": placa_limpa,
                             "sucesso": False,
                             "status_code": status,
                             "tentativas": tentativa,
-                            "erro": "Acesso temporariamente bloqueado pela API Pública (Rate Limit). O sistema pausará para proteção."
+                            "erro": msg_bloqueio
                         }
                         yield {"tipo": "resultado", "resultado": ultimo_resultado}
                         return
@@ -214,7 +232,7 @@ class AcheCarService:
                         "mensagem": f"{motivo_retentativa} na placa {placa_limpa}. Tentando novamente ({tentativa + 1} de {max_tentativas})..."
                     }
                     # Pausa curta antes de retentar com outro User-Agent
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(1.0)
                 else:
                     # Esgotou todas as tentativas
                     yield {"tipo": "resultado", "resultado": ultimo_resultado}
@@ -225,7 +243,7 @@ class AcheCarService:
         cls,
         placa: str,
         session: Optional[aiohttp.ClientSession] = None,
-        max_tentativas: int = 3
+        max_tentativas: int = 2
     ) -> Dict[str, Any]:
         """
         Consulta os dados do veículo na base pública AcheCar para uma placa,
@@ -233,7 +251,7 @@ class AcheCarService:
         """
         close_session = False
         if session is None:
-            session = aiohttp.ClientSession()
+            session = cls._criar_sessao()
             close_session = True
 
         try:
@@ -255,7 +273,7 @@ class AcheCarService:
     async def consultar_em_massa(
         cls,
         placas: List[str],
-        max_tentativas: int = 3
+        max_tentativas: int = 2
     ) -> Dict[str, Any]:
         """
         Consulta uma lista de placas com intervalo suave e retentativa automática em timeouts.
@@ -263,7 +281,7 @@ class AcheCarService:
         resultados = []
         bloqueado = False
 
-        async with aiohttp.ClientSession() as session:
+        async with cls._criar_sessao() as session:
             for idx, placa in enumerate(placas):
                 res = await cls.consultar_placa(placa, session=session, max_tentativas=max_tentativas)
                 resultados.append(res)
@@ -289,7 +307,7 @@ class AcheCarService:
     async def consultar_em_massa_stream(
         cls,
         placas: List[str],
-        max_tentativas: int = 3
+        max_tentativas: int = 2
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Gerador assíncrono para streaming de progresso em tempo real (Server-Sent Events).
@@ -305,7 +323,7 @@ class AcheCarService:
         resultados = []
         bloqueado = False
 
-        async with aiohttp.ClientSession() as session:
+        async with cls._criar_sessao() as session:
             for idx, placa in enumerate(placas):
                 numero_atual = idx + 1
                 percentual = round((numero_atual / total) * 100, 1)
