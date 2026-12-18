@@ -306,18 +306,19 @@ class AcheCarService:
                         elif status == 429:
                             retry_after = response.headers.get("Retry-After")
                             try:
-                                espera_retry = max(10.0, min(25.0, float(retry_after))) if retry_after else 15.0
+                                espera_429 = max(20, min(60, int(float(retry_after)))) if retry_after else 35
                             except (ValueError, TypeError):
-                                espera_retry = 15.0
-                            precisa_retentar = True
-                            motivo_retentativa = f"Limite de velocidade (HTTP 429). Aguardando {int(espera_retry)}s"
+                                espera_429 = 35
                             ultimo_resultado = {
                                 "placa": placa_limpa,
                                 "sucesso": False,
                                 "status_code": 429,
+                                "retry_after": espera_429,
                                 "tentativas": tentativa,
-                                "erro": "Acesso temporariamente limitado pela base pública (HTTP 429). Aguarde alguns minutos."
+                                "erro": f"Limite de velocidade (HTTP 429). Aguardando {espera_429}s para retomar."
                             }
+                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                            return
                         elif status == 404:
                             ultimo_resultado = {
                                 "placa": placa_limpa,
@@ -526,6 +527,19 @@ class AcheCarService:
                         "erro": "Tempo de espera esgotado ao consultar base pública."
                     }
 
+                if res.get("status_code") == 429:
+                    espera = int(res.get("retry_after") or 35)
+                    yield {
+                        "tipo": "rate_limit",
+                        "atual": numero_atual,
+                        "total": total,
+                        "percentual": round(((numero_atual - 1) / total) * 100, 1),
+                        "placa": placa,
+                        "espera": espera,
+                        "mensagem": f"Limite temporário (HTTP 429) na placa {placa}. Aguardando {espera}s para continuar..."
+                    }
+                    return
+
                 resultados.append(res)
 
                 # Notifica o resultado final obtido desta placa específica
@@ -538,18 +552,17 @@ class AcheCarService:
                     "resultado": res
                 }
 
-                if res.get("status_code") in (403, 429):
+                if res.get("status_code") == 403:
                     bloqueado = True
                     yield {
                         "tipo": "alerta",
-                        "mensagem": "Aviso: A API pública retornou restrição de acesso. Consulta interrompida para sua proteção."
+                        "mensagem": "Aviso: A API pública retornou restrição de acesso (HTTP 403). Consulta interrompida para sua proteção."
                     }
                     break
 
                 # Intervalo suave humano com feedback visual (pula se veio do cache)
                 if idx < len(placas) - 1 and not res.get("cache"):
-                    min_delay, max_delay = (5.0, 8.0) if total > 4 else (3.5, 6.0)
-                    delay = round(random.uniform(min_delay, max_delay), 1)
+                    delay = round(random.uniform(10.0, 15.0), 1)
                     yield {
                         "tipo": "pausa",
                         "segundos": delay,
@@ -559,6 +572,10 @@ class AcheCarService:
                         "mensagem": f"Aguardando intervalo seguro anti-bloqueio ({delay}s)..."
                     }
                     await asyncio.sleep(delay)
+
+                    # A cada 5 consultas, alterna User-Agent para o próximo bloco
+                    if numero_atual % 5 == 0:
+                        session_ua = random.choice(cls.USER_AGENTS)
 
         yield {
             "tipo": "concluido",

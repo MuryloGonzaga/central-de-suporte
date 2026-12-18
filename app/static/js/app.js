@@ -264,58 +264,100 @@ async function consultarAcheCarStream() {
         btn.innerHTML = '<i class="fa-solid fa-search"></i> Consultar Placas';
     };
 
-    const continuarPlacasRestantes = async () => {
+    const aguardarCooldown = async (segundos, placaAtual) => {
+        for (let s = segundos; s > 0; s--) {
+            if (progressText) {
+                progressText.innerHTML = `<i class="fa-solid fa-clock fa-spin" style="color: #F59E0B;"></i> Limite de velocidade na placa <strong>${placaAtual}</strong>. Retomando automaticamente em <strong>${s}s</strong>...`;
+            }
+            await new Promise(r => setTimeout(r, 1000));
+        }
+    };
+
+    const continuarPlacasRestantes = async (esperaInicial = 0) => {
+        if (esperaInicial > 0) {
+            const jaProcessadasInit = new Set(acheCarResultados.map(r => r.placa));
+            const primeiraRestante = placasEsperadas.find(p => !jaProcessadasInit.has(p)) || '';
+            await aguardarCooldown(esperaInicial, primeiraRestante);
+        }
+
         const jaProcessadas = new Set(acheCarResultados.map(r => r.placa));
         const restantes = placasEsperadas.filter(p => !jaProcessadas.has(p));
         if (restantes.length === 0) {
-            if (progressText) progressText.textContent = 'Conexão encerrada. Verifique os resultados acima.';
+            if (progressText) progressText.textContent = 'Consulta concluída!';
+            if (progressPct) progressPct.textContent = '100%';
+            if (progressFill) progressFill.style.width = '100%';
             finalizarBotao();
             return;
         }
 
-        if (progressText) {
-            progressText.textContent = `Conexão SSE interrompida. Continuando ${restantes.length} placa(s) restante(s)...`;
-        }
+        const total = placasEsperadas.length || (jaProcessadas.size + restantes.length);
 
         for (let i = 0; i < restantes.length; i++) {
             const placa = restantes[i];
-            const total = placasEsperadas.length || restantes.length;
             const atual = jaProcessadas.size + i + 1;
             const pct = Math.round((atual / total) * 1000) / 10;
 
-            if (progressText) progressText.textContent = `Consultando placa ${placa} (${atual} de ${total})...`;
-            if (progressPct) progressPct.textContent = `${pct}%`;
-            if (progressFill) progressFill.style.width = `${pct}%`;
-
-            try {
-                const resp = await fetch(`/api/consulta/placa/${encodeURIComponent(placa)}`);
-                const res = await resp.json();
-                acheCarResultados.push(res);
-                adicionarLinhaAcheCar(res);
-
-                if (res.status_code === 403 || res.status_code === 429) {
-                    showToast(res.erro || 'Acesso bloqueado pela API Pública.', 'warning');
-                    break;
+            let resFinal = null;
+            for (let tent = 1; tent <= 3; tent++) {
+                if (progressText) {
+                    progressText.textContent = tent > 1
+                        ? `Retentando placa ${placa} (${atual} de ${total}) - tentativa ${tent}/3...`
+                        : `Consultando placa ${placa} (${atual} de ${total})...`;
                 }
-            } catch (e) {
-                acheCarResultados.push({
-                    placa,
-                    sucesso: false,
-                    status_code: 408,
-                    erro: 'Tempo de espera esgotado na consulta individual.'
-                });
-                adicionarLinhaAcheCar(acheCarResultados[acheCarResultados.length - 1]);
+                if (progressPct) progressPct.textContent = `${pct}%`;
+                if (progressFill) progressFill.style.width = `${pct}%`;
+
+                try {
+                    const resp = await fetch(`/api/consulta/placa/${encodeURIComponent(placa)}`);
+                    const res = await resp.json();
+
+                    if (res.status_code === 429 && tent < 3) {
+                        const espera = Number(res.retry_after) || 35;
+                        await aguardarCooldown(espera, placa);
+                        continue;
+                    }
+
+                    resFinal = res;
+                    break;
+                } catch (e) {
+                    if (tent < 3) {
+                        await aguardarCooldown(5, placa);
+                        continue;
+                    }
+                    resFinal = {
+                        placa,
+                        sucesso: false,
+                        status_code: 408,
+                        erro: 'Tempo de espera esgotado na consulta individual.'
+                    };
+                }
             }
 
-            if (i < restantes.length - 1) {
-                await new Promise(r => setTimeout(r, 3200));
+            if (resFinal) {
+                acheCarResultados.push(resFinal);
+                adicionarLinhaAcheCar(resFinal);
+
+                if (resFinal.status_code === 403) {
+                    showToast(resFinal.erro || 'Acesso bloqueado pela API Pública.', 'warning');
+                    break;
+                }
+            }
+
+            if (i < restantes.length - 1 && !(resFinal && resFinal.cache)) {
+                const pausaMs = 10000 + Math.random() * 5000;
+                const pausaSeg = (pausaMs / 1000).toFixed(1);
+                if (progressText) {
+                    progressText.textContent = `Aguardando intervalo seguro anti-bloqueio (${pausaSeg}s)...`;
+                }
+                await new Promise(r => setTimeout(r, pausaMs));
             }
         }
 
-        if (progressText) progressText.textContent = `Consulta concluída! ${acheCarResultados.length} placa(s) processadas.`;
+        if (progressText) progressText.textContent = `Consulta concluída! ${acheCarResultados.length} de ${total} placa(s) processadas.`;
         if (progressPct) progressPct.textContent = '100%';
         if (progressFill) progressFill.style.width = '100%';
         finalizarBotao();
+        showToast(`Consulta concluída! ${acheCarResultados.length} de ${total} placa(s) processadas.`, 'success');
     };
 
     try {
@@ -343,6 +385,15 @@ async function consultarAcheCarStream() {
                     }
                 } else if (data.tipo === 'pausa') {
                     if (progressText) progressText.textContent = data.mensagem;
+                } else if (data.tipo === 'rate_limit') {
+                    consultaConcluida = true;
+                    if (acheCarEventSource) {
+                        acheCarEventSource.close();
+                        acheCarEventSource = null;
+                    }
+                    const espera = Number(data.espera) || 35;
+                    showToast(data.mensagem || `Limite temporário atingido. Aguardando ${espera}s para continuar...`, 'warning');
+                    continuarPlacasRestantes(espera);
                 } else if (data.tipo === 'tentativa') {
                     if (progressText) {
                         progressText.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin" style="color: #F59E0B;"></i> ${data.mensagem}`;
