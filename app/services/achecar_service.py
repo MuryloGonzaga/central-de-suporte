@@ -63,8 +63,11 @@ class AcheCarService:
     _cache_placas: Dict[str, Dict[str, Any]] = {}
     _CACHE_TTL_SEGUNDOS = 86400
     _CACHE_MAX_ITENS = 500
-    # Semáforo global para evitar rajadas simultâneas quando múltiplos usuários consultam ao mesmo tempo
+    # Fila global (1 requisição por vez) e controle de intervalo mínimo entre usuários simultâneos
     _consulta_lock = asyncio.Semaphore(1)
+    _ultima_requisicao_ts: float = 0.0
+    _INTERVALO_FILA_MIN: float = 13.0
+    _INTERVALO_FILA_MAX: float = 22.0
 
     @classmethod
     def _criar_sessao(cls) -> aiohttp.ClientSession:
@@ -157,7 +160,7 @@ class AcheCarService:
             async with session.get(
                 url,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=28, connect=5, sock_read=25)
+                timeout=aiohttp.ClientTimeout(total=45, connect=5, sock_read=40)
             ) as resp:
                 if resp.status == 200:
                     dados = await resp.json()
@@ -270,85 +273,96 @@ class AcheCarService:
 
             try:
                 async with cls._consulta_lock:
-                    async with session.get(
-                        cls.BASE_URL,
-                        params=params,
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=10, connect=4, sock_read=8)
-                    ) as response:
-                        status = response.status
-                        if status == 200:
-                            raw_html = await response.text()
-                            dados = cls._extrair_dados_keplaca(raw_html, placa_limpa, tentativa)
-                            if dados:
-                                cls._salvar_cache(placa_limpa, dados)
-                                yield {"tipo": "resultado", "resultado": dados}
+                    # Respeita o intervalo global entre qualquer consulta externa (inclusive de usuários simultâneos)
+                    if cls._ultima_requisicao_ts > 0:
+                        decorrido = time.monotonic() - cls._ultima_requisicao_ts
+                        intervalo_alvo = random.uniform(cls._INTERVALO_FILA_MIN, cls._INTERVALO_FILA_MAX)
+                        if decorrido < intervalo_alvo:
+                            await asyncio.sleep(intervalo_alvo - decorrido)
+
+                    try:
+                        req_ctx = session.get(
+                            cls.BASE_URL,
+                            params=params,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=10, connect=4, sock_read=8)
+                        )
+                        async with req_ctx as response:
+                            status = response.status
+                            if status == 200:
+                                raw_html = await response.text()
+                                dados = cls._extrair_dados_keplaca(raw_html, placa_limpa, tentativa)
+                                if dados:
+                                    cls._salvar_cache(placa_limpa, dados)
+                                    yield {"tipo": "resultado", "resultado": dados}
+                                    return
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": 404,
+                                    "tentativas": tentativa,
+                                    "erro": "Placa não encontrada na base pública."
+                                }
+                                yield {"tipo": "resultado", "resultado": ultimo_resultado}
                                 return
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": 404,
-                                "tentativas": tentativa,
-                                "erro": "Placa não encontrada na base pública."
-                            }
-                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                            return
-                        elif status == 403:
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": 403,
-                                "tentativas": tentativa,
-                                "erro": "Acesso temporariamente bloqueado pela base pública (HTTP 403). Aguarde alguns minutos."
-                            }
-                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                            return
-                        elif status == 429:
-                            retry_after = response.headers.get("Retry-After")
-                            try:
-                                espera_429 = max(20, min(60, int(float(retry_after)))) if retry_after else 35
-                            except (ValueError, TypeError):
-                                espera_429 = 35
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": 429,
-                                "retry_after": espera_429,
-                                "tentativas": tentativa,
-                                "erro": f"Limite de velocidade (HTTP 429). Aguardando {espera_429}s para retomar."
-                            }
-                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                            return
-                        elif status == 404:
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": 404,
-                                "tentativas": tentativa,
-                                "erro": "Placa não encontrada na base pública."
-                            }
-                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                            return
-                        elif status in (500, 502, 503, 504):
-                            precisa_retentar = True
-                            motivo_retentativa = f"Servidor público instável (HTTP {status})"
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": status,
-                                "tentativas": tentativa,
-                                "erro": f"Erro na base pública (Código de resposta: {status})."
-                            }
-                        else:
-                            ultimo_resultado = {
-                                "placa": placa_limpa,
-                                "sucesso": False,
-                                "status_code": status,
-                                "tentativas": tentativa,
-                                "erro": f"Erro na base pública (Código de resposta: {status})."
-                            }
-                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                            return
+                            elif status == 403:
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": 403,
+                                    "tentativas": tentativa,
+                                    "erro": "Acesso temporariamente bloqueado pela base pública (HTTP 403). Aguarde alguns minutos."
+                                }
+                                yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                                return
+                            elif status == 429:
+                                retry_after = response.headers.get("Retry-After")
+                                try:
+                                    espera_429 = max(20, min(60, int(float(retry_after)))) if retry_after else 35
+                                except (ValueError, TypeError):
+                                    espera_429 = 35
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": 429,
+                                    "retry_after": espera_429,
+                                    "tentativas": tentativa,
+                                    "erro": f"Limite de velocidade (HTTP 429). Aguardando {espera_429}s para retomar."
+                                }
+                                yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                                return
+                            elif status == 404:
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": 404,
+                                    "tentativas": tentativa,
+                                    "erro": "Placa não encontrada na base pública."
+                                }
+                                yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                                return
+                            elif status in (500, 502, 503, 504):
+                                precisa_retentar = True
+                                motivo_retentativa = f"Servidor público instável (HTTP {status})"
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": status,
+                                    "tentativas": tentativa,
+                                    "erro": f"Erro na base pública (Código de resposta: {status})."
+                                }
+                            else:
+                                ultimo_resultado = {
+                                    "placa": placa_limpa,
+                                    "sucesso": False,
+                                    "status_code": status,
+                                    "tentativas": tentativa,
+                                    "erro": f"Erro na base pública (Código de resposta: {status})."
+                                }
+                                yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                                return
+                    finally:
+                        cls._ultima_requisicao_ts = time.monotonic()
 
             except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as e:
                 precisa_retentar = True
@@ -562,7 +576,7 @@ class AcheCarService:
 
                 # Intervalo suave humano com feedback visual (pula se veio do cache)
                 if idx < len(placas) - 1 and not res.get("cache"):
-                    delay = round(random.uniform(10.0, 15.0), 1)
+                    delay = round(random.uniform(cls._INTERVALO_FILA_MIN, cls._INTERVALO_FILA_MAX), 1)
                     yield {
                         "tipo": "pausa",
                         "segundos": delay,

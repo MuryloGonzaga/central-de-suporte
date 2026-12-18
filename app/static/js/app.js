@@ -344,7 +344,7 @@ async function consultarAcheCarStream() {
             }
 
             if (i < restantes.length - 1 && !(resFinal && resFinal.cache)) {
-                const pausaMs = 10000 + Math.random() * 5000;
+                const pausaMs = 13000 + Math.random() * 9000;
                 const pausaSeg = (pausaMs / 1000).toFixed(1);
                 if (progressText) {
                     progressText.textContent = `Aguardando intervalo seguro anti-bloqueio (${pausaSeg}s)...`;
