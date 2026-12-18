@@ -146,7 +146,10 @@ class AcheCarService:
     ) -> Dict[str, Any]:
         """Encaminha a consulta de placa para o proxy local rodando no PC da empresa."""
         url = f"{proxy_url.rstrip('/')}/placa/{placa_limpa}"
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "ngrok-skip-browser-warning": "true"
+        }
         if proxy_secret:
             headers["x-proxy-key"] = proxy_secret
 
@@ -154,7 +157,7 @@ class AcheCarService:
             async with session.get(
                 url,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=12, connect=5, sock_read=10)
+                timeout=aiohttp.ClientTimeout(total=28, connect=5, sock_read=25)
             ) as resp:
                 if resp.status == 200:
                     dados = await resp.json()
@@ -263,6 +266,7 @@ class AcheCarService:
 
             precisa_retentar = False
             motivo_retentativa = ""
+            espera_retry = 1.0
 
             try:
                 async with cls._consulta_lock:
@@ -289,16 +293,31 @@ class AcheCarService:
                             }
                             yield {"tipo": "resultado", "resultado": ultimo_resultado}
                             return
-                        elif status in (403, 429):
+                        elif status == 403:
                             ultimo_resultado = {
                                 "placa": placa_limpa,
                                 "sucesso": False,
-                                "status_code": status,
+                                "status_code": 403,
                                 "tentativas": tentativa,
-                                "erro": f"Acesso temporariamente limitado pela base pública (HTTP {status}). Aguarde alguns minutos."
+                                "erro": "Acesso temporariamente bloqueado pela base pública (HTTP 403). Aguarde alguns minutos."
                             }
                             yield {"tipo": "resultado", "resultado": ultimo_resultado}
                             return
+                        elif status == 429:
+                            retry_after = response.headers.get("Retry-After")
+                            try:
+                                espera_retry = max(10.0, min(25.0, float(retry_after))) if retry_after else 15.0
+                            except (ValueError, TypeError):
+                                espera_retry = 15.0
+                            precisa_retentar = True
+                            motivo_retentativa = f"Limite de velocidade (HTTP 429). Aguardando {int(espera_retry)}s"
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": 429,
+                                "tentativas": tentativa,
+                                "erro": "Acesso temporariamente limitado pela base pública (HTTP 429). Aguarde alguns minutos."
+                            }
                         elif status == 404:
                             ultimo_resultado = {
                                 "placa": placa_limpa,
@@ -371,8 +390,8 @@ class AcheCarService:
                         "max_tentativas": max_tentativas,
                         "mensagem": f"{motivo_retentativa} na placa {placa_limpa}. Tentando novamente ({tentativa + 1} de {max_tentativas})..."
                     }
-                    # Pausa curta antes de retentar com outro User-Agent
-                    await asyncio.sleep(1.0)
+                    # Pausa antes de retentar (1.0s para timeout/5xx, ou cooldown do Retry-After para HTTP 429)
+                    await asyncio.sleep(espera_retry)
                 else:
                     # Esgotou todas as tentativas
                     yield {"tipo": "resultado", "resultado": ultimo_resultado}
@@ -529,7 +548,8 @@ class AcheCarService:
 
                 # Intervalo suave humano com feedback visual (pula se veio do cache)
                 if idx < len(placas) - 1 and not res.get("cache"):
-                    delay = round(random.uniform(3.5, 6.0), 1)
+                    min_delay, max_delay = (5.0, 8.0) if total > 4 else (3.5, 6.0)
+                    delay = round(random.uniform(min_delay, max_delay), 1)
                     yield {
                         "tipo": "pausa",
                         "segundos": delay,
