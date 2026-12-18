@@ -60,5 +60,9 @@ APP_PORT = int(get_env_flexible("APP_PORT", default="8000"))
 SECRET_KEY = get_env_flexible("SECRET_KEY", default="chave-secreta-central-suporte-2026")
 DEBUG_MODE = get_env_flexible("DEBUG", default="false").lower() in ("true", "1", "yes")
 
+# Proxy Local para Consulta de Placas (para contornar bloqueio de IP de datacenter na Vercel)
+PLACA_PROXY_URL = get_env_flexible("PLACA_PROXY_URL", "PLATE_PROXY_URL").rstrip("/")
+PLACA_PROXY_SECRET = get_env_flexible("PLACA_PROXY_SECRET", "PLATE_PROXY_SECRET")
+
 # Título e Informações da Aplicação
 APP_NAME = get_env_flexible("APP_NAME", default="Central de Suporte - Rastreamento & WebRota")

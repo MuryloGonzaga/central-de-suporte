@@ -137,12 +137,79 @@ class AcheCarService:
         }
 
     @classmethod
+    async def _consultar_via_proxy(
+        cls,
+        placa_limpa: str,
+        session: aiohttp.ClientSession,
+        proxy_url: str,
+        proxy_secret: str
+    ) -> Dict[str, Any]:
+        """Encaminha a consulta de placa para o proxy local rodando no PC da empresa."""
+        url = f"{proxy_url.rstrip('/')}/placa/{placa_limpa}"
+        headers = {"Accept": "application/json"}
+        if proxy_secret:
+            headers["x-proxy-key"] = proxy_secret
+
+        try:
+            async with session.get(
+                url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=12, connect=5, sock_read=10)
+            ) as resp:
+                if resp.status == 200:
+                    dados = await resp.json()
+                    if dados.get("sucesso"):
+                        cls._salvar_cache(placa_limpa, dados)
+                    return dados
+                elif resp.status in (401, 403):
+                    return {
+                        "placa": placa_limpa,
+                        "sucesso": False,
+                        "status_code": resp.status,
+                        "tentativas": 1,
+                        "erro": "Chave de acesso do proxy local inválida (PLACA_PROXY_SECRET)."
+                    }
+                elif resp.status in (502, 503, 530):
+                    return {
+                        "placa": placa_limpa,
+                        "sucesso": False,
+                        "status_code": 503,
+                        "tentativas": 1,
+                        "erro": "Proxy local de placas offline no momento. Verifique se o PC servidor está ligado."
+                    }
+                else:
+                    return {
+                        "placa": placa_limpa,
+                        "sucesso": False,
+                        "status_code": resp.status,
+                        "tentativas": 1,
+                        "erro": f"Erro no proxy local (HTTP {resp.status})."
+                    }
+        except (asyncio.TimeoutError, aiohttp.ServerTimeoutError):
+            return {
+                "placa": placa_limpa,
+                "sucesso": False,
+                "status_code": 408,
+                "tentativas": 1,
+                "erro": "Tempo esgotado ao conectar no proxy local de placas (PC offline ou túnel fechado)."
+            }
+        except Exception as e:
+            return {
+                "placa": placa_limpa,
+                "sucesso": False,
+                "status_code": 503,
+                "tentativas": 1,
+                "erro": f"Proxy local de placas inacessível: {str(e)}"
+            }
+
+    @classmethod
     async def consultar_placa_stream(
         cls,
         placa: str,
         session: aiohttp.ClientSession,
         max_tentativas: int = 2,
-        user_agent: Optional[str] = None
+        user_agent: Optional[str] = None,
+        usar_proxy: bool = True
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Consulta os dados do veículo na base pública KePlaca para uma placa,
@@ -167,6 +234,14 @@ class AcheCarService:
         if em_cache:
             yield {"tipo": "resultado", "resultado": em_cache}
             return
+
+        # 2. Se houver proxy local configurado (ex: na Vercel apontando para o PC via Cloudflare Tunnel), usa o proxy
+        if usar_proxy:
+            from app.config import PLACA_PROXY_URL, PLACA_PROXY_SECRET
+            if PLACA_PROXY_URL:
+                res_proxy = await cls._consultar_via_proxy(placa_limpa, session, PLACA_PROXY_URL, PLACA_PROXY_SECRET)
+                yield {"tipo": "resultado", "resultado": res_proxy}
+                return
 
         ua = user_agent or random.choice(cls.USER_AGENTS)
         tentativa = 0
@@ -309,7 +384,8 @@ class AcheCarService:
         placa: str,
         session: Optional[aiohttp.ClientSession] = None,
         max_tentativas: int = 2,
-        user_agent: Optional[str] = None
+        user_agent: Optional[str] = None,
+        usar_proxy: bool = True
     ) -> Dict[str, Any]:
         """
         Consulta os dados do veículo na base pública KePlaca para uma placa,
@@ -322,7 +398,7 @@ class AcheCarService:
 
         try:
             ultimo = None
-            async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas, user_agent=user_agent):
+            async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas, user_agent=user_agent, usar_proxy=usar_proxy):
                 if evt.get("tipo") == "resultado":
                     ultimo = evt.get("resultado")
             return ultimo or {
