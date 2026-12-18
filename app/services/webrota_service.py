@@ -289,6 +289,7 @@ class WebrotaService:
 
         try:
             seriais_encontrados = []
+            placa_veiculo = None
             for formato in formatos_para_testar:
                 url_device = f"{cls.BASE_URL}/device/"
                 params_device = {
@@ -301,9 +302,12 @@ class WebrotaService:
                         dados = await resp.json()
                         lista_devs = dados if isinstance(dados, list) else dados.get('data', [])
                         for dev in lista_devs:
-                            veiculo = dev.get('vehicle', {})
-                            if veiculo and '*' in veiculo.get('plate', ''):
+                            veiculo = dev.get('vehicle') or {}
+                            plate_dev = (veiculo.get('plate') or '').strip()
+                            if veiculo and '*' in plate_dev:
                                 continue
+                            if plate_dev and not placa_veiculo:
+                                placa_veiculo = plate_dev
                             serial = dev.get('serial')
                             if serial and serial not in seriais_encontrados:
                                 seriais_encontrados.append(serial)
@@ -317,9 +321,12 @@ class WebrotaService:
                                     dados2 = await resp2.json()
                                     lista_devs = dados2 if isinstance(dados2, list) else dados2.get('data', [])
                                     for dev in lista_devs:
-                                        veiculo = dev.get('vehicle', {})
-                                        if veiculo and '*' in veiculo.get('plate', ''):
+                                        veiculo = dev.get('vehicle') or {}
+                                        plate_dev = (veiculo.get('plate') or '').strip()
+                                        if veiculo and '*' in plate_dev:
                                             continue
+                                        if plate_dev and not placa_veiculo:
+                                            placa_veiculo = plate_dev
                                         serial = dev.get('serial')
                                         if serial and serial not in seriais_encontrados:
                                             seriais_encontrados.append(serial)
@@ -361,6 +368,11 @@ class WebrotaService:
                         if os_filtradas:
                             os_filtradas.sort(key=lambda x: x.get('date_execution'), reverse=True)
                             ultima_os = os_filtradas[0]
+                            if not placa_veiculo:
+                                veic_os = ultima_os.get('vehicle') or {}
+                                plate_os = (veic_os.get('plate') or '').strip()
+                                if plate_os and '*' not in plate_os:
+                                    placa_veiculo = plate_os
                             local_instalacao = ultima_os.get('local')
                             if local_instalacao is None or not str(local_instalacao).strip():
                                 local_instalacao = "-"
@@ -396,6 +408,7 @@ class WebrotaService:
 
             return {
                 "identificador": identificador,
+                "placa": placa_veiculo or identificador,
                 "sucesso": True,
                 "possui_multiplos_equipamentos": len(detalhes_seriais) > 1,
                 "total_equipamentos": len(detalhes_seriais),

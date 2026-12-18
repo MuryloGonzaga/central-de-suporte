@@ -626,10 +626,11 @@ function adicionarCardLocal(item) {
             `;
         });
 
+        const placaExibicao = item.placa || item.identificador;
         card.innerHTML = `
             <div class="local-card-header">
                 <div>
-                    <span class="tag-placa">${item.identificador}</span>
+                    <span class="tag-placa">${placaExibicao}</span>
                 </div>
                 <div>${badgeMulti}</div>
             </div>
@@ -1273,7 +1274,8 @@ function copiarMensagemLocal() {
     }
 
     const blocos = localResultados.map(item => {
-        let texto = `🛠️ *Placa/Identificador:* ${item.identificador}`;
+        const placaExibicao = item.placa || item.identificador;
+        let texto = `🛠️ *Placa/Identificador:* ${placaExibicao}`;
         if (item.sucesso && item.seriais && item.seriais.length > 0) {
             item.seriais.forEach((ser, idx) => {
                 const labelEquip = item.possui_multiplos_equipamentos ? ` (Equipamento ${ser.numero_equipamento || (idx + 1)})` : '';
@@ -1308,13 +1310,14 @@ function obterMatrizLocal() {
     const linhas = [];
 
     localResultados.forEach(item => {
+        const placaExibicao = item.placa || item.identificador || '';
         if (item.sucesso && item.seriais && item.seriais.length > 0) {
             item.seriais.forEach((ser, idx) => {
                 const equip = item.possui_multiplos_equipamentos ? `Equipamento ${ser.numero_equipamento || (idx + 1)}` : 'Equipamento Único';
                 const dataFormatada = ser.data_execucao ? formatarDataIso(ser.data_execucao) : 'Sem data';
                 const statusText = ser.status ? `Status (${ser.status})` : 'Sem OS Válida';
                 linhas.push([
-                    item.identificador || '',
+                    placaExibicao,
                     equip,
                     ser.serial || '',
                     ser.local || '',
@@ -1324,7 +1327,7 @@ function obterMatrizLocal() {
             });
         } else {
             linhas.push([
-                item.identificador || '',
+                placaExibicao,
                 '-',
                 '-',
                 item.erro || 'Não localizado',
