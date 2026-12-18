@@ -2,6 +2,8 @@ import re
 import asyncio
 import random
 import socket
+import time
+import html as html_lib
 import aiohttp
 from typing import List, Dict, Any, Optional, AsyncGenerator
 
@@ -46,37 +48,105 @@ def extrair_placas(texto: str) -> Dict[str, List[str]]:
 
 
 class AcheCarService:
-    BASE_URL = "https://www.achecar.com.br/api/free-lookup"
-    # User-Agents realistas para alternar em caso de consultas e retentativas
+    BASE_URL = "https://www.keplaca.com/placa"
+    ACHECAR_FALLBACK_URL = "https://www.achecar.com.br/api/free-lookup"
+    # User-Agents realistas (mantemos o mesmo UA dentro de uma sessão/lote para simular navegação real)
     USER_AGENTS = [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 Edg/123.0.0.0",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0"
     ]
+
+    # Cache em memória para evitar requisições repetidas ao site externo (TTL: 24h)
+    _cache_placas: Dict[str, Dict[str, Any]] = {}
+    _CACHE_TTL_SEGUNDOS = 86400
+    _CACHE_MAX_ITENS = 500
+    # Semáforo global para evitar rajadas simultâneas quando múltiplos usuários consultam ao mesmo tempo
+    _consulta_lock = asyncio.Semaphore(1)
 
     @classmethod
     def _criar_sessao(cls) -> aiohttp.ClientSession:
-        """Cria ClientSession IPv4 sem keep-alive persistente para evitar travamentos de socket/DNS."""
+        """Cria ClientSession IPv4 com suporte a cookies de sessão."""
         connector = aiohttp.TCPConnector(
             family=socket.AF_INET,
-            force_close=True,
             enable_cleanup_closed=True
         )
         return aiohttp.ClientSession(connector=connector)
+
+    @classmethod
+    def _obter_cache(cls, placa: str) -> Optional[Dict[str, Any]]:
+        item = cls._cache_placas.get(placa)
+        if not item:
+            return None
+        if (time.time() - item["ts"]) > cls._CACHE_TTL_SEGUNDOS:
+            cls._cache_placas.pop(placa, None)
+            return None
+        dados = dict(item["dados"])
+        dados["cache"] = True
+        return dados
+
+    @classmethod
+    def _salvar_cache(cls, placa: str, dados: Dict[str, Any]) -> None:
+        if len(cls._cache_placas) >= cls._CACHE_MAX_ITENS:
+            # Remove o item mais antigo
+            mais_antigo = min(cls._cache_placas.items(), key=lambda kv: kv[1]["ts"])[0]
+            cls._cache_placas.pop(mais_antigo, None)
+        cls._cache_placas[placa] = {"ts": time.time(), "dados": dict(dados)}
+
+    @classmethod
+    def _extrair_dados_keplaca(cls, raw_html: str, placa: str, tentativa: int) -> Optional[Dict[str, Any]]:
+        """Extrai os dados da tabela HTML do KePlaca."""
+        if not raw_html:
+            return None
+
+        campos: Dict[str, str] = {}
+        rows = re.findall(r'<tr[^>]*>\s*<td[^>]*>(.*?)</td>\s*<td[^>]*>(.*?)</td>\s*</tr>', raw_html, re.S | re.I)
+        for k_raw, v_raw in rows:
+            k_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', k_raw)).strip().rstrip(':').lower()
+            v_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', v_raw)).strip()
+            if k_clean and v_clean and k_clean not in campos:
+                campos[k_clean] = v_clean
+
+        marca = campos.get("marca")
+        modelo = campos.get("modelo")
+        if not marca and not modelo:
+            return None
+
+        ano_fab = campos.get("ano", "N/A")
+        ano_mod = campos.get("ano modelo") or ano_fab
+        tipo_veiculo = campos.get("segmento") or campos.get("especie veiculo") or "N/A"
+
+        return {
+            "placa": placa,
+            "sucesso": True,
+            "status_code": 200,
+            "tentativas": tentativa,
+            "origem": "keplaca",
+            "marca": marca or "Desconhecida",
+            "modelo": modelo or "",
+            "ano_fabricacao": ano_fab,
+            "ano_modelo": ano_mod,
+            "cor": campos.get("cor", "N/A"),
+            "tipo_veiculo": tipo_veiculo,
+            "combustivel": campos.get("combustível") or campos.get("combustivel") or "N/A",
+            "municipio": campos.get("município") or campos.get("municipio") or "N/A",
+            "uf": campos.get("uf", "N/A"),
+            "dados_completos": campos
+        }
 
     @classmethod
     async def consultar_placa_stream(
         cls,
         placa: str,
         session: aiohttp.ClientSession,
-        max_tentativas: int = 2
+        max_tentativas: int = 2,
+        user_agent: Optional[str] = None
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
-        Consulta os dados do veículo na base pública AcheCar para uma placa.
-        Em caso de Timeout ou instabilidade de rede transitória, tenta novamente
-        automaticamente (até max_tentativas) para nunca deixar a placa no limbo.
+        Consulta os dados do veículo na base pública KePlaca para uma placa,
+        com cache, cadência humana e retentativa automática em caso de timeout.
         """
         placa_limpa = re.sub(r'[^a-zA-Z0-9]', '', placa).upper()
         if not PADRAO_PLACA.match(placa_limpa):
@@ -92,103 +162,98 @@ class AcheCarService:
             }
             return
 
+        # 1. Verifica cache em memória antes de fazer qualquer requisição externa
+        em_cache = cls._obter_cache(placa_limpa)
+        if em_cache:
+            yield {"tipo": "resultado", "resultado": em_cache}
+            return
+
+        ua = user_agent or random.choice(cls.USER_AGENTS)
         tentativa = 0
         ultimo_resultado = None
 
         while tentativa < max_tentativas:
             tentativa += 1
-            ua = random.choice(cls.USER_AGENTS)
             headers = {
                 "User-Agent": ua,
-                "Accept": "application/json, text/plain, */*",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
                 "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-                "Referer": f"https://www.achecar.com.br/consulta-gratuita?plate={placa_limpa}"
+                "Referer": "https://www.keplaca.com/",
+                "Upgrade-Insecure-Requests": "1",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin"
             }
-            params = {"plate": placa_limpa}
+            params = {"placa-fipe": placa_limpa}
 
             precisa_retentar = False
             motivo_retentativa = ""
 
             try:
-                # Timeout enxuto (8s total, 4s conexão, 6s leitura) para falhar rápido e não estourar limite serverless
-                async with session.get(
-                    cls.BASE_URL,
-                    params=params,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=8, connect=4, sock_read=6)
-                ) as response:
-                    status = response.status
-                    if status == 200:
-                        dados = await response.json()
-                        ultimo_resultado = {
-                            "placa": placa_limpa,
-                            "sucesso": True,
-                            "status_code": 200,
-                            "tentativas": tentativa,
-                            "marca": dados.get("brand", "Desconhecida"),
-                            "modelo": dados.get("model", ""),
-                            "ano_fabricacao": dados.get("year", "N/A"),
-                            "ano_modelo": dados.get("yearModel", "N/A"),
-                            "cor": dados.get("color", "N/A"),
-                            "tipo_veiculo": dados.get("vehicleType", "N/A"),
-                            "combustivel": dados.get("fuel", "N/A"),
-                            "municipio": dados.get("city", "N/A"),
-                            "uf": dados.get("state", "N/A"),
-                            "dados_completos": dados
-                        }
-                        yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                        return
-                    elif status in (403, 429):
-                        # Rate limit ou verificação anti-bot: parar para proteção e exibir motivo real
-                        msg_bloqueio = "Acesso temporariamente bloqueado pela API Pública (Rate Limit). O sistema pausará para proteção."
-                        try:
-                            err_json = await response.json(content_type=None)
-                            detalhe = err_json.get("message") or err_json.get("error")
-                            if detalhe:
-                                msg_bloqueio = f"API Pública retornou HTTP {status}: {detalhe}"
-                        except Exception:
-                            pass
-                        ultimo_resultado = {
-                            "placa": placa_limpa,
-                            "sucesso": False,
-                            "status_code": status,
-                            "tentativas": tentativa,
-                            "erro": msg_bloqueio
-                        }
-                        yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                        return
-                    elif status == 404:
-                        # Placa realmente não encontrada
-                        ultimo_resultado = {
-                            "placa": placa_limpa,
-                            "sucesso": False,
-                            "status_code": 404,
-                            "tentativas": tentativa,
-                            "erro": "Placa não encontrada na base pública."
-                        }
-                        yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                        return
-                    elif status in (500, 502, 503, 504):
-                        # Erro temporário do servidor da base pública
-                        precisa_retentar = True
-                        motivo_retentativa = f"Servidor público instável (HTTP {status})"
-                        ultimo_resultado = {
-                            "placa": placa_limpa,
-                            "sucesso": False,
-                            "status_code": status,
-                            "tentativas": tentativa,
-                            "erro": f"Erro na API Pública (Código de resposta: {status})."
-                        }
-                    else:
-                        ultimo_resultado = {
-                            "placa": placa_limpa,
-                            "sucesso": False,
-                            "status_code": status,
-                            "tentativas": tentativa,
-                            "erro": f"Erro na API Pública (Código de resposta: {status})."
-                        }
-                        yield {"tipo": "resultado", "resultado": ultimo_resultado}
-                        return
+                async with cls._consulta_lock:
+                    async with session.get(
+                        cls.BASE_URL,
+                        params=params,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=10, connect=4, sock_read=8)
+                    ) as response:
+                        status = response.status
+                        if status == 200:
+                            raw_html = await response.text()
+                            dados = cls._extrair_dados_keplaca(raw_html, placa_limpa, tentativa)
+                            if dados:
+                                cls._salvar_cache(placa_limpa, dados)
+                                yield {"tipo": "resultado", "resultado": dados}
+                                return
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": 404,
+                                "tentativas": tentativa,
+                                "erro": "Placa não encontrada na base pública."
+                            }
+                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                            return
+                        elif status in (403, 429):
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": status,
+                                "tentativas": tentativa,
+                                "erro": f"Acesso temporariamente limitado pela base pública (HTTP {status}). Aguarde alguns minutos."
+                            }
+                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                            return
+                        elif status == 404:
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": 404,
+                                "tentativas": tentativa,
+                                "erro": "Placa não encontrada na base pública."
+                            }
+                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                            return
+                        elif status in (500, 502, 503, 504):
+                            precisa_retentar = True
+                            motivo_retentativa = f"Servidor público instável (HTTP {status})"
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": status,
+                                "tentativas": tentativa,
+                                "erro": f"Erro na base pública (Código de resposta: {status})."
+                            }
+                        else:
+                            ultimo_resultado = {
+                                "placa": placa_limpa,
+                                "sucesso": False,
+                                "status_code": status,
+                                "tentativas": tentativa,
+                                "erro": f"Erro na base pública (Código de resposta: {status})."
+                            }
+                            yield {"tipo": "resultado", "resultado": ultimo_resultado}
+                            return
 
             except (asyncio.TimeoutError, aiohttp.ServerTimeoutError) as e:
                 precisa_retentar = True
@@ -243,10 +308,11 @@ class AcheCarService:
         cls,
         placa: str,
         session: Optional[aiohttp.ClientSession] = None,
-        max_tentativas: int = 2
+        max_tentativas: int = 2,
+        user_agent: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Consulta os dados do veículo na base pública AcheCar para uma placa,
+        Consulta os dados do veículo na base pública KePlaca para uma placa,
         com retentativa automática em caso de timeout.
         """
         close_session = False
@@ -256,7 +322,7 @@ class AcheCarService:
 
         try:
             ultimo = None
-            async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas):
+            async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas, user_agent=user_agent):
                 if evt.get("tipo") == "resultado":
                     ultimo = evt.get("resultado")
             return ultimo or {
@@ -280,19 +346,20 @@ class AcheCarService:
         """
         resultados = []
         bloqueado = False
+        session_ua = random.choice(cls.USER_AGENTS)
 
         async with cls._criar_sessao() as session:
             for idx, placa in enumerate(placas):
-                res = await cls.consultar_placa(placa, session=session, max_tentativas=max_tentativas)
+                res = await cls.consultar_placa(placa, session=session, max_tentativas=max_tentativas, user_agent=session_ua)
                 resultados.append(res)
 
                 if res.get("status_code") in (403, 429):
                     bloqueado = True
                     break
 
-                # Intervalo suave OBRIGATÓRIO entre cada consulta (3.0 a 4.5 segundos)
-                if idx < len(placas) - 1:
-                    delay = random.uniform(3.0, 4.5)
+                # Intervalo suave humano apenas quando houve requisição externa (não cacheada)
+                if idx < len(placas) - 1 and not res.get("cache"):
+                    delay = random.uniform(3.5, 6.0)
                     await asyncio.sleep(delay)
 
         return {
@@ -322,6 +389,7 @@ class AcheCarService:
 
         resultados = []
         bloqueado = False
+        session_ua = random.choice(cls.USER_AGENTS)
 
         async with cls._criar_sessao() as session:
             for idx, placa in enumerate(placas):
@@ -339,7 +407,7 @@ class AcheCarService:
                 }
 
                 res = None
-                async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas):
+                async for evt in cls.consultar_placa_stream(placa, session=session, max_tentativas=max_tentativas, user_agent=session_ua):
                     if evt.get("tipo") == "tentativa":
                         # Notifica o usuário na tela que ocorreu timeout e que a placa está sendo retentada
                         yield {
@@ -383,9 +451,9 @@ class AcheCarService:
                     }
                     break
 
-                # Intervalo suave obrigatório com feedback visual
-                if idx < len(placas) - 1:
-                    delay = round(random.uniform(3.0, 4.5), 1)
+                # Intervalo suave humano com feedback visual (pula se veio do cache)
+                if idx < len(placas) - 1 and not res.get("cache"):
+                    delay = round(random.uniform(3.5, 6.0), 1)
                     yield {
                         "tipo": "pausa",
                         "segundos": delay,
